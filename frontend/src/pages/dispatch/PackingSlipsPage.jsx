@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Package } from 'lucide-react';
 import { getPackingSlips, createPackingSlip } from '../../api/dispatchApi';
-import { getOrders } from '../../api/salesApi';
+import { getOrders, getOrderById } from '../../api/salesApi';
 import PageHeader from '../../components/PageHeader';
 import EmptyState from '../../components/EmptyState';
 import Modal from '../../components/Modal';
@@ -43,22 +43,30 @@ export default function PackingSlipsPage() {
     }
   };
 
-  const handleOrderChange = (orderId) => {
+  const handleOrderChange = async (orderId) => {
     setSelectedOrderId(orderId);
+    setPackQuantities({});
+    setBatchNumbers({});
     if (orderId) {
-      const order = orders.find(o => o.id === orderId);
-      if (order && order.line_items) {
-        let parsed = order.line_items;
-        if (typeof parsed === 'string') parsed = JSON.parse(parsed);
-        setSelectedOrderItems(parsed);
-      } else {
+      try {
+        const orderData = await getOrderById(orderId);
+        const items = orderData.order?.items || [];
+        setSelectedOrderItems(items);
+        const initialPack = {};
+        const initialBatch = {};
+        items.forEach(it => {
+          initialPack[it.item_id] = it.qty;
+          initialBatch[it.item_id] = 'BATCH-001';
+        });
+        setPackQuantities(initialPack);
+        setBatchNumbers(initialBatch);
+      } catch (err) {
+        console.error('Failed to load order items', err);
         setSelectedOrderItems([]);
       }
     } else {
       setSelectedOrderItems([]);
     }
-    setPackQuantities({});
-    setBatchNumbers({});
   };
 
   const handleSubmit = async (e) => {
@@ -211,7 +219,7 @@ export default function PackingSlipsPage() {
                   <div key={item.item_id} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center sheet p-3">
                     <div className="sm:col-span-2">
                       <p className="font-semibold text-sm text-text-primary">{item.item_name}</p>
-                      <p className="text-xs text-text-muted mt-0.5"><span className="stamp">{item.item_code}</span> | Ordered: {item.qty} {item.unit}</p>
+                      <p className="text-xs text-text-muted mt-0.5"><span className="stamp">{item.item_code}</span> | Ordered: {item.qty} {item.unit || 'Nos'}</p>
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-text-muted mb-1">Pack Qty</label>

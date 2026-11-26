@@ -558,7 +558,7 @@ export const getOrderById = async (req, res, next) => {
     if (orderRes.rows.length === 0) return res.status(404).json({ success: false, message: 'Sales Order not found.' });
 
     const itemsRes = await db.query(`
-      SELECT soi.*, i.name AS item_name, i.item_code, i.current_stock AS available_qty,
+      SELECT soi.*, i.name AS item_name, i.item_code, i.unit, i.current_stock AS available_qty,
              GREATEST(soi.qty - i.current_stock, 0) AS shortfall
       FROM sales_order_items soi
       LEFT JOIN items i ON soi.item_id = i.id

@@ -1,6 +1,7 @@
 import bcryptjs from 'bcryptjs';
 import { query as dbQuery, pool } from '../models/db.js';
 import { logActivity } from './userController.js';
+import { generateTempPassword } from '../utils/passwordPolicy.js';
 const db = { query: dbQuery, pool };
 
 // Helper to initialize leave balances for a year if they don't exist
@@ -66,17 +67,18 @@ export const createEmployee = async (req, res, next) => {
     await client.query('BEGIN');
 
     let createdUserId = null;
+    let tempPassword = null;
     if (email) {
       // Check if user already exists
       const userCheck = await client.query(`SELECT id FROM users WHERE email = $1`, [email]);
       if (userCheck.rows.length > 0) {
         createdUserId = userCheck.rows[0].id;
       } else {
-        // Create user account with default password Welcome@123
-        const passwordHash = await bcryptjs.hash('Welcome@123', 12);
+        tempPassword = generateTempPassword();
+        const passwordHash = await bcryptjs.hash(tempPassword, 12);
         const userRes = await client.query(`
-          INSERT INTO users (name, email, password_hash, department_id, is_active)
-          VALUES ($1, $2, $3, $4, TRUE) RETURNING id
+          INSERT INTO users (name, email, password_hash, department_id, is_active, must_change_password)
+          VALUES ($1, $2, $3, $4, TRUE, TRUE) RETURNING id
         `, [name, email, passwordHash, department_id || null]);
         createdUserId = userRes.rows[0].id;
 
@@ -104,7 +106,11 @@ export const createEmployee = async (req, res, next) => {
     await client.query('COMMIT');
     await logActivity(req.user.id, 'CREATE_EMPLOYEE', 'hr', emp.id, req);
 
-    return res.status(201).json({ success: true, employee: emp });
+    const responsePayload = { success: true, employee: emp };
+    if (tempPassword) {
+      responsePayload.temp_password = tempPassword;
+    }
+    return res.status(201).json(responsePayload);
   } catch (e) {
     await client.query('ROLLBACK');
     next(e);

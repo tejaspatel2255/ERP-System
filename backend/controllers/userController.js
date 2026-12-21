@@ -1,6 +1,24 @@
 import bcryptjs from 'bcryptjs';
 import { validationResult } from 'express-validator';
 import db from '../models/db.js';
+import { validatePasswordPolicy } from '../utils/passwordPolicy.js';
+
+const isAdminCaller = (req) => Array.isArray(req.user?.roles) && req.user.roles.includes('Admin');
+
+/**
+ * Ensure targetUserId is not the last active Admin. Must be called inside a transaction.
+ */
+const isLastActiveAdmin = async (client, targetUserId) => {
+  const res = await client.query(
+    `SELECT ur.user_id
+     FROM user_roles ur
+     JOIN roles r ON ur.role_id = r.id
+     JOIN users u ON ur.user_id = u.id
+     WHERE r.name = 'Admin' AND u.is_active = TRUE
+     FOR UPDATE OF ur`
+  );
+  return res.rows.length <= 1 && res.rows.some((row) => String(row.user_id) === String(targetUserId));
+};
 
 /**
  * Helper to log system activity
@@ -130,37 +148,60 @@ export const createUser = async (req, res, next) => {
 
   const { name, email, password, department_id, roles } = req.body;
 
+  const policy = validatePasswordPolicy(password);
+  if (!policy.valid) {
+    return res.status(400).json({ success: false, message: policy.message });
+  }
+
+  const client = await db.pool.connect();
   try {
-    const existingUser = await db.query(`SELECT id FROM users WHERE email = $1`, [email]);
+    await client.query('BEGIN');
+
+    const existingUser = await client.query(`SELECT id FROM users WHERE email = $1`, [email]);
     if (existingUser.rows.length > 0) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ success: false, message: 'Email already exists.' });
+    }
+
+    let resolvedRoles = [];
+    if (roles && Array.isArray(roles) && roles.length > 0) {
+      const uniqueRoles = [...new Set(roles.map(String))];
+      const rolesIdResult = await client.query(
+        `SELECT id, name FROM roles WHERE name = ANY($1) OR id::text = ANY($1)`,
+        [uniqueRoles]
+      );
+      if (rolesIdResult.rows.length !== uniqueRoles.length) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'One or more specified roles do not exist.' });
+      }
+      if (rolesIdResult.rows.some((r) => r.name === 'Admin') && !isAdminCaller(req)) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ success: false, message: 'Only Admin may assign the Admin role.' });
+      }
+      resolvedRoles = rolesIdResult.rows;
     }
 
     // Hash password
     const passwordHash = await bcryptjs.hash(password, 12);
 
-    // 1. Insert User
+    // 1. Insert User with must_change_password = TRUE
     const insertUserText = `
-      INSERT INTO users (name, email, password_hash, department_id, is_active)
-      VALUES ($1, $2, $3, $4, TRUE)
-      RETURNING id, name, email, department_id, is_active
+      INSERT INTO users (name, email, password_hash, department_id, is_active, must_change_password)
+      VALUES ($1, $2, $3, $4, TRUE, TRUE)
+      RETURNING id, name, email, department_id, is_active, must_change_password
     `;
-    const userResult = await db.query(insertUserText, [name, email, passwordHash, department_id]);
+    const userResult = await client.query(insertUserText, [name, email, passwordHash, department_id]);
     const newUser = userResult.rows[0];
 
     // 2. Assign Roles (if provided)
-    if (roles && Array.isArray(roles) && roles.length > 0) {
-      // Map roles to ID
-      const findRolesText = `SELECT id FROM roles WHERE name = ANY($1) OR id::text = ANY($1)`;
-      const rolesIdResult = await db.query(findRolesText, [roles]);
-      
-      for (const roleRow of rolesIdResult.rows) {
-        await db.query(
-          `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-          [newUser.id, roleRow.id]
-        );
-      }
+    for (const roleRow of resolvedRoles) {
+      await client.query(
+        `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [newUser.id, roleRow.id]
+      );
     }
+
+    await client.query('COMMIT');
 
     // 3. Log Activity
     await logActivity(req.user.id, 'CREATE', 'users', newUser.id, req);
@@ -171,7 +212,10 @@ export const createUser = async (req, res, next) => {
       user: newUser
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     next(error);
+  } finally {
+    client.release();
   }
 };
 
@@ -226,18 +270,38 @@ export const updateUser = async (req, res, next) => {
 export const deactivateUser = async (req, res, next) => {
   const { id } = req.params;
 
+  if (String(req.user.id) === String(id)) {
+    return res.status(403).json({ success: false, message: 'You cannot deactivate yourself.' });
+  }
+
+  const client = await db.pool.connect();
   try {
+    await client.query('BEGIN');
+
+    if (await isLastActiveAdmin(client, id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Cannot deactivate the last active Admin.' });
+    }
+
     const deactivateText = `
       UPDATE users
       SET is_active = FALSE
       WHERE id = $1
       RETURNING id, name, is_active
     `;
-    const result = await db.query(deactivateText, [id]);
+    const result = await client.query(deactivateText, [id]);
 
     if (result.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ success: false, message: 'User not found.' });
     }
+
+    await client.query(
+      `UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+      [id]
+    );
+
+    await client.query('COMMIT');
 
     // Log Activity
     await logActivity(req.user.id, 'DEACTIVATE', 'users', id, req);
@@ -248,7 +312,10 @@ export const deactivateUser = async (req, res, next) => {
       user: result.rows[0]
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     next(error);
+  } finally {
+    client.release();
   }
 };
 
@@ -286,25 +353,60 @@ export const assignUserRoles = async (req, res, next) => {
   const { id } = req.params;
   const { roles } = req.body; // Array of role IDs or role names
 
+  if (String(req.user.id) === String(id)) {
+    return res.status(403).json({ success: false, message: 'You cannot change your own roles.' });
+  }
+
   if (!roles || !Array.isArray(roles)) {
     return res.status(400).json({ success: false, message: 'Roles array is required.' });
   }
 
+  const client = await db.pool.connect();
   try {
+    await client.query('BEGIN');
+
+    const uniqueRoles = [...new Set(roles.map(String))];
+    let rolesResult = { rows: [] };
+    if (uniqueRoles.length > 0) {
+      rolesResult = await client.query(
+        `SELECT id, name FROM roles WHERE id::text = ANY($1) OR name = ANY($1)`,
+        [uniqueRoles]
+      );
+      if (rolesResult.rows.length !== uniqueRoles.length) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'One or more specified roles do not exist.' });
+      }
+    }
+
+    const assigningAdmin = rolesResult.rows.some((r) => r.name === 'Admin');
+    if (assigningAdmin && !isAdminCaller(req)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, message: 'Only Admin may assign the Admin role.' });
+    }
+
+    if (!assigningAdmin && (await isLastActiveAdmin(client, id))) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Cannot remove the Admin role from the last active Admin.' });
+    }
+
     // 1. Delete existing roles
-    await db.query(`DELETE FROM user_roles WHERE user_id = $1`, [id]);
+    await client.query(`DELETE FROM user_roles WHERE user_id = $1`, [id]);
 
-    // 2. Fetch role IDs for insertion
-    const findRolesText = `SELECT id FROM roles WHERE id::text = ANY($1) OR name = ANY($1)`;
-    const rolesResult = await db.query(findRolesText, [roles]);
-
-    // 3. Insert new roles
+    // 2. Insert new roles
     for (const roleRow of rolesResult.rows) {
-      await db.query(
-        `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)`,
+      await client.query(
+        `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
         [id, roleRow.id]
       );
     }
+
+    // Revoke all refresh tokens when roles change
+    await client.query(
+      `UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
+      [id]
+    );
+
+    await client.query('COMMIT');
 
     // Log Activity
     await logActivity(req.user.id, 'ASSIGN_ROLES', 'users', id, req);
@@ -314,7 +416,10 @@ export const assignUserRoles = async (req, res, next) => {
       message: 'User roles updated successfully.'
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     next(error);
+  } finally {
+    client.release();
   }
 };
 
@@ -440,44 +545,64 @@ export const setRolePermissions = async (req, res, next) => {
     return res.status(400).json({ success: false, message: 'Permissions array is required.' });
   }
 
+  const client = await db.pool.connect();
   try {
-    // 1. Delete existing role permissions
-    await db.query(`DELETE FROM role_permissions WHERE role_id = $1`, [id]);
+    await client.query('BEGIN');
 
-    if (permissions.length === 0) {
-      return res.status(200).json({ success: true, message: 'All permissions revoked for this role.' });
+    const roleRes = await client.query(`SELECT id, name FROM roles WHERE id = $1`, [id]);
+    if (roleRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Role not found.' });
     }
 
-    // 2. Fetch correct permission IDs for combinations
-    // Construct lookup map
-    const allPermissionsRes = await db.query(`SELECT id, module_name, action FROM permissions`);
+    if (roleRes.rows[0].name === 'Admin' && !isAdminCaller(req)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, message: 'Only Admin may change permissions of the Admin role.' });
+    }
+
+    // Validate all requested permission pairs exist
+    const allPermissionsRes = await client.query(`SELECT id, module_name, action FROM permissions`);
     const permMap = {};
-    allPermissionsRes.rows.forEach(p => {
+    allPermissionsRes.rows.forEach((p) => {
       permMap[`${p.module_name}:${p.action}`] = p.id;
     });
 
-    // 3. Link matching permissions to the role
+    const permIds = [];
     for (const p of permissions) {
-      const key = `${p.module_name}:${p.action}`;
+      const key = `${p?.module_name}:${p?.action}`;
       const permId = permMap[key];
-
-      if (permId) {
-        await db.query(
-          `INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-          [id, permId]
-        );
+      if (!permId) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: `Unknown permission: ${key}` });
       }
+      permIds.push(permId);
     }
+
+    // 1. Delete existing role permissions
+    await client.query(`DELETE FROM role_permissions WHERE role_id = $1`, [id]);
+
+    // 2. Link matching permissions to the role
+    for (const permId of permIds) {
+      await client.query(
+        `INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [id, permId]
+      );
+    }
+
+    await client.query('COMMIT');
 
     // Log Activity
     await logActivity(req.user.id, 'UPDATE_PERMISSIONS', 'roles', id, req);
 
     return res.status(200).json({
       success: true,
-      message: 'Role permissions updated successfully.'
+      message: permissions.length === 0 ? 'All permissions revoked for this role.' : 'Role permissions updated successfully.'
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     next(error);
+  } finally {
+    client.release();
   }
 };
 
@@ -594,14 +719,37 @@ export const approveUser = async (req, res, next) => {
   const { id } = req.params;
   const { role_id, role_name, department_id } = req.body;
 
+  const client = await db.pool.connect();
   try {
+    await client.query('BEGIN');
+
     // 1. Verify user exists
-    const userCheck = await db.query(`SELECT id, email, name FROM users WHERE id = $1`, [id]);
+    const userCheck = await client.query(`SELECT id, email, name FROM users WHERE id = $1`, [id]);
     if (userCheck.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ success: false, message: 'User not found.' });
     }
 
-    // 2. Update is_active to TRUE (and department_id if provided)
+    // 2. Validate role BEFORE activating user
+    const targetRole = role_id || role_name;
+    let selectedRoleId = null;
+    if (targetRole) {
+      const roleResult = await client.query(
+        `SELECT id, name FROM roles WHERE id::text = $1 OR name = $1`,
+        [targetRole]
+      );
+      if (roleResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: 'Specified role not found.' });
+      }
+      if (roleResult.rows[0].name === 'Admin' && !isAdminCaller(req)) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ success: false, message: 'Only Admin may approve a user into the Admin role.' });
+      }
+      selectedRoleId = roleResult.rows[0].id;
+    }
+
+    // 3. Update is_active to TRUE (and department_id if provided)
     let updateQuery = `UPDATE users SET is_active = TRUE`;
     const queryParams = [id];
 
@@ -611,26 +759,21 @@ export const approveUser = async (req, res, next) => {
     }
 
     updateQuery += ` WHERE id = $1 RETURNING id, name, email, is_active, department_id;`;
-    const updateResult = await db.query(updateQuery, queryParams);
+    const updateResult = await client.query(updateQuery, queryParams);
     const updatedUser = updateResult.rows[0];
 
-    // 3. Assign role if specified
-    const targetRole = role_id || role_name;
-    if (targetRole) {
-      const findRoleText = `SELECT id FROM roles WHERE id::text = $1 OR name = $1`;
-      const roleResult = await db.query(findRoleText, [targetRole]);
-
-      if (roleResult.rows.length > 0) {
-        const selectedRoleId = roleResult.rows[0].id;
-        await db.query(`DELETE FROM user_roles WHERE user_id = $1`, [id]);
-        await db.query(
-          `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-          [id, selectedRoleId]
-        );
-      }
+    // 4. Assign role if specified
+    if (selectedRoleId) {
+      await client.query(`DELETE FROM user_roles WHERE user_id = $1`, [id]);
+      await client.query(
+        `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [id, selectedRoleId]
+      );
     }
 
-    // 4. Log Activity
+    await client.query('COMMIT');
+
+    // 5. Log Activity
     await logActivity(req.user.id, 'APPROVE_USER', 'users', id, req);
 
     return res.status(200).json({
@@ -639,7 +782,10 @@ export const approveUser = async (req, res, next) => {
       user: updatedUser
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     next(error);
+  } finally {
+    client.release();
   }
 };
 
@@ -650,11 +796,26 @@ export const approveUser = async (req, res, next) => {
 export const rejectUser = async (req, res, next) => {
   const { id } = req.params;
 
+  if (String(req.user.id) === String(id)) {
+    return res.status(403).json({ success: false, message: 'You cannot reject yourself.' });
+  }
+
   try {
-    const userCheck = await db.query(`SELECT id, email, name FROM users WHERE id = $1`, [id]);
+    const userCheck = await db.query(`SELECT id, email, name, is_active FROM users WHERE id = $1`, [id]);
     if (userCheck.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'User not found.' });
     }
+
+    if (userCheck.rows[0].is_active) {
+      return res.status(400).json({ success: false, message: 'Only inactive pending users can be rejected.' });
+    }
+
+    const activityCheck = await db.query(`SELECT 1 FROM activity_logs WHERE user_id = $1 LIMIT 1`, [id]);
+    if (activityCheck.rows.length > 0) {
+      return res.status(400).json({ success: false, message: 'Cannot reject a user with existing activity logs.' });
+    }
+
+    await db.query(`UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, [id]);
 
     // Delete user (cascade handles user_roles)
     await db.query(`DELETE FROM users WHERE id = $1`, [id]);
@@ -748,13 +909,25 @@ export const updateRole = async (req, res, next) => {
     return res.status(400).json({ success: false, message: 'Role name is required.' });
   }
 
-  try {
-    const updateText = `UPDATE roles SET name = $1 WHERE id = $2 RETURNING id, name`;
-    const result = await db.query(updateText, [name.trim(), id]);
+  const trimmedName = name.trim();
 
-    if (result.rows.length === 0) {
+  try {
+    const existingRes = await db.query(`SELECT id, name FROM roles WHERE id = $1`, [id]);
+    if (existingRes.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Role not found.' });
     }
+
+    const currentName = existingRes.rows[0].name;
+    if (currentName === 'Admin') {
+      return res.status(400).json({ success: false, message: 'The Admin role cannot be renamed.' });
+    }
+
+    if (trimmedName === 'Admin' && !isAdminCaller(req)) {
+      return res.status(403).json({ success: false, message: 'Only Admin may rename a role to Admin.' });
+    }
+
+    const updateText = `UPDATE roles SET name = $1 WHERE id = $2 RETURNING id, name`;
+    const result = await db.query(updateText, [trimmedName, id]);
 
     await logActivity(req.user.id, 'UPDATE', 'roles', id, req);
 

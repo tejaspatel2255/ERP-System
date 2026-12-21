@@ -36,7 +36,7 @@ export const uploadDesignFile = async (req, res, next) => {
     await client.query('BEGIN');
 
     // 1. Upload to Supabase bucket 'design-files'
-    const fileUrl = await uploadToSupabase('design-files', req.file);
+    const fileUrl = await uploadToSupabase('design-files', req.file, { allowDwg: true });
     const fileType = req.file.originalname.split('.').pop() || '';
 
     // 2. Insert into design_files
@@ -126,7 +126,7 @@ export const uploadNewVersion = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Design file not found.' });
     }
 
-    const fileUrl = await uploadToSupabase('design-files', req.file);
+    const fileUrl = await uploadToSupabase('design-files', req.file, { allowDwg: true });
 
     // Get max version number
     const vRes = await client.query(`

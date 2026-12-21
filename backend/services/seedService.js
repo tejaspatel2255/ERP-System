@@ -56,7 +56,7 @@ export const runSeedAdmin = async (adminPassword = process.env.SEED_ADMIN_PASSWO
   const modules = [
     'sales', 'purchase', 'inventory', 'store', 'production', 
     'maintenance', 'qa', 'qc', 'dispatch', 'hr', 'design', 
-    'settings', 'users', 'auth', 'dashboard'
+    'settings', 'users', 'auth', 'roles', 'dashboard'
   ];
   const actions = ['view', 'create', 'edit', 'delete', 'approve'];
 

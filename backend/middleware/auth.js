@@ -33,6 +33,23 @@ export const verifyToken = (req, res, next) => {
     
     // Attach decoded user info (including id, email, roles, permissions) to req.user
     req.user = decoded;
+
+    if (decoded.must_change_password) {
+      const path = (req.originalUrl || req.url || '').split('?')[0];
+      const allowed = [
+        '/api/auth/change-password',
+        '/api/auth/me',
+        '/api/auth/logout'
+      ];
+      if (!allowed.includes(path)) {
+        return res.status(403).json({
+          success: false,
+          code: 'PASSWORD_CHANGE_REQUIRED',
+          message: 'Password change required before accessing this resource.'
+        });
+      }
+    }
+
     next();
   } catch (error) {
     return res.status(401).json({
@@ -54,7 +71,8 @@ export const generateTokens = (user) => {
     name: user.name,
     department_id: user.department_id,
     roles: user.roles || [],
-    permissions: user.permissions || []
+    permissions: user.permissions || [],
+    must_change_password: Boolean(user.must_change_password)
   };
 
   const accessToken = jwt.sign(payload, JWT_SECRET, {

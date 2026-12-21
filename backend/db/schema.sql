@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS users (
     name VARCHAR(255) NOT NULL,
     email VARCHAR(255) UNIQUE NOT NULL,
     password_hash VARCHAR(255) NOT NULL,
+    must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
     is_active BOOLEAN DEFAULT FALSE,
     department_id UUID REFERENCES departments(id) ON DELETE SET NULL ON UPDATE CASCADE,
     created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS activity_logs (
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID REFERENCES users(id) ON DELETE CASCADE,
-    token TEXT UNIQUE NOT NULL,
+    token TEXT UNIQUE,
+    token_hash TEXT UNIQUE,
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -1193,6 +1195,7 @@ ON CONFLICT (user_id, role_id) DO NOTHING;
 INSERT INTO permissions (module_name, action) VALUES
 -- Auth & Roles
 ('auth', 'view'), ('auth', 'create'), ('auth', 'edit'), ('auth', 'delete'),
+('roles', 'view'), ('roles', 'create'), ('roles', 'edit'), ('roles', 'delete'),
 -- Sales
 ('sales', 'view'), ('sales', 'create'), ('sales', 'edit'), ('sales', 'delete'),
 -- Purchase

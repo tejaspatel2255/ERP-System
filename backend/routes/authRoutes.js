@@ -1,7 +1,7 @@
 import express from 'express';
 import { body } from 'express-validator';
 import rateLimit from 'express-rate-limit';
-import { login, refresh, logout, me, register } from '../controllers/authController.js';
+import { login, refresh, logout, me, register, changePassword } from '../controllers/authController.js';
 import { verifyToken } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -18,6 +18,16 @@ const authLimiter = rateLimit({
   legacyHeaders: false
 });
 
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 60,
+  message: {
+    success: false,
+    message: 'Too many requests from this IP. Please try again after 15 minutes.'
+  },
+  standardHeaders: true,
+  legacyHeaders: false
+});
 // Input validation rules
 const loginValidation = [
   body('email')
@@ -39,8 +49,8 @@ const registerValidation = [
     .withMessage('Must be a valid email address.')
     .normalizeEmail(),
   body('password')
-    .isLength({ min: 6 })
-    .withMessage('Password must be at least 6 characters long.')
+    .isLength({ min: 10 })
+    .withMessage('Password must be at least 10 characters long.')
 ];
 
 const tokenValidation = (req, res, next) => {
@@ -51,11 +61,17 @@ const tokenValidation = (req, res, next) => {
   next();
 };
 
+const changePasswordValidation = [
+  body('current_password').notEmpty().withMessage('Current password is required.'),
+  body('new_password').notEmpty().withMessage('New password is required.')
+];
+
 // Auth Routes
 router.post('/login', authLimiter, loginValidation, login);
 router.post('/register', authLimiter, registerValidation, register);
-router.post('/refresh', tokenValidation, refresh);
-router.post('/logout', logout);
+router.post('/refresh', refreshLimiter, tokenValidation, refresh);
+router.post('/logout', refreshLimiter, logout);
 router.get('/me', verifyToken, me);
+router.post('/change-password', verifyToken, changePasswordValidation, changePassword);
 
 export default router;

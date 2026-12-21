@@ -41,6 +41,7 @@ import cookieParser from 'cookie-parser';
 
 // Import central error handler
 import { errorHandler } from './middleware/errorHandler.js';
+import { cleanupExpiredRefreshTokens } from './controllers/authController.js';
 
 // Import all routes
 import authRoutes from './routes/authRoutes.js';
@@ -144,6 +145,8 @@ const PORT = process.env.PORT || 5000;
 if (process.env.NODE_ENV !== 'test') {
   app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
+    cleanupExpiredRefreshTokens();
+    setInterval(cleanupExpiredRefreshTokens, 24 * 60 * 60 * 1000).unref();
   });
 }
 

@@ -13,19 +13,24 @@ import {
   updatePurchaseOrder,
   submitPurchaseOrder,
   approvePurchaseOrder,
+  getPurchaseOrderMatch,
   rejectPurchaseOrder,
   updatePurchaseOrderStatus,
   getVendorInvoices,
   createVendorInvoice,
   getVendorInvoiceById,
   updateVendorInvoiceStatus,
+  recordVendorPayment,
   getSpendByVendor,
   getSpendByItem,
   getSpendByMonth,
   getPendingPurchaseOrders
 } from '../controllers/purchaseController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 // Apply auth middleware for all purchase routes
 router.use(verifyToken);
@@ -47,8 +52,9 @@ router.post('/orders', requirePermission('purchase', 'create'), createPurchaseOr
 router.get('/orders/:id', requirePermission('purchase', 'view'), getPurchaseOrderById);
 router.put('/orders/:id', requirePermission('purchase', 'edit'), updatePurchaseOrder);
 router.patch('/orders/:id/submit', requirePermission('purchase', 'edit'), submitPurchaseOrder);
-router.patch('/orders/:id/approve', requirePermission('purchase', 'edit'), approvePurchaseOrder);
-router.patch('/orders/:id/reject', requirePermission('purchase', 'edit'), rejectPurchaseOrder);
+router.patch('/orders/:id/approve', requirePermission('purchase', 'approve'), approvePurchaseOrder);
+router.get('/orders/:id/match', requirePermission('purchase', 'view'), getPurchaseOrderMatch);
+router.patch('/orders/:id/reject', requirePermission('purchase', 'approve'), rejectPurchaseOrder);
 router.patch('/orders/:id/status', requirePermission('purchase', 'edit'), updatePurchaseOrderStatus);
 
 // ==========================================
@@ -58,6 +64,7 @@ router.get('/invoices', requirePermission('purchase', 'view'), getVendorInvoices
 router.post('/invoices', requirePermission('purchase', 'create'), createVendorInvoice);
 router.get('/invoices/:id', requirePermission('purchase', 'view'), getVendorInvoiceById);
 router.patch('/invoices/:id/status', requirePermission('purchase', 'edit'), updateVendorInvoiceStatus);
+router.post('/invoices/:id/payments', requirePermission('purchase', 'create'), recordVendorPayment);
 
 // ==========================================
 // ANALYTICS / REPORTS

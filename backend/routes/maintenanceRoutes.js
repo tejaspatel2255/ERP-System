@@ -7,7 +7,10 @@ import {
   getIssues, createIssue, getIssueById, updateIssue
 } from '../controllers/maintenanceController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 router.use(verifyToken);
 
 // Assets

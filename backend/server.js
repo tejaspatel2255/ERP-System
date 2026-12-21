@@ -1,16 +1,11 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
-import { createRequire } from 'module';
-const nativeRequire = createRequire(import.meta.url);
+import crypto from 'crypto';
 import db from './models/db.js';
-
-const require = (id) => {
-  if (id === './models/db' || id === './models/db.js') {
-    return db;
-  }
-  return nativeRequire(id);
-};
+import logger from './utils/logger.js';
+import pinoHttp from 'pino-http';
+import rateLimit from 'express-rate-limit';
 
 // Startup Environment Variable Validation
 const requiredEnvVars = [
@@ -79,6 +74,35 @@ app.use(
   })
 );
 
+// Trust proxy configuration (1 in production by default, false in development)
+const trustProxyEnv = process.env.TRUST_PROXY;
+const trustProxyValue =
+  trustProxyEnv !== undefined
+    ? trustProxyEnv === 'true'
+      ? 1
+      : trustProxyEnv === 'false'
+        ? false
+        : Number.isNaN(Number(trustProxyEnv))
+          ? trustProxyEnv
+          : Number(trustProxyEnv)
+    : process.env.NODE_ENV === 'production'
+      ? 1
+      : false;
+app.set('trust proxy', trustProxyValue);
+
+// Request ID & structured HTTP logging
+app.use(
+  pinoHttp({
+    logger,
+    genReqId: (req, res) => {
+      const existingId = req.headers['x-request-id'];
+      const id = existingId && typeof existingId === 'string' ? existingId : crypto.randomUUID();
+      res.setHeader('X-Request-Id', id);
+      return id;
+    }
+  })
+);
+
 // Enable CORS
 const corsOptions = {
   origin: process.env.CLIENT_URL || 'http://localhost:5173',
@@ -86,25 +110,40 @@ const corsOptions = {
 };
 app.use(cors(corsOptions));
 
-// HTTP request logging middleware
-if (process.env.NODE_ENV === 'development') {
-  app.use(morgan('dev'));
-} else {
-  app.use(morgan('combined'));
-}
-
 // Parse incoming JSON, URL-encoded requests, and cookies
 app.use(cookieParser());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
-// Health check route
+// General API rate limiter: 300 requests per 15 min per IP
+const generalApiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  message: {
+    success: false,
+    message: 'Too many requests from this IP. Please try again after 15 minutes.'
+  },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+app.use('/api', generalApiLimiter);
+
+// Health & readiness check routes (never expose err.message)
 app.get('/health', async (req, res) => {
   try {
-    await require('./models/db').query('SELECT 1');
-    res.json({ status: 'ok', database: 'connected' });
-  } catch (err) {
-    res.status(500).json({ status: 'error', database: 'disconnected', error: err.message });
+    await db.query('SELECT 1');
+    res.json({ status: 'ok' });
+  } catch {
+    res.status(500).json({ status: 'error' });
+  }
+});
+
+app.get('/ready', async (req, res) => {
+  try {
+    await db.query('SELECT 1');
+    res.json({ status: 'ok' });
+  } catch {
+    res.status(500).json({ status: 'error' });
   }
 });
 
@@ -142,12 +181,52 @@ app.use(errorHandler);
 
 const PORT = process.env.PORT || 5000;
 
+let server = null;
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
+  server = app.listen(PORT, () => {
+    logger.info({ port: PORT }, 'Server running');
     cleanupExpiredRefreshTokens();
     setInterval(cleanupExpiredRefreshTokens, 24 * 60 * 60 * 1000).unref();
   });
 }
+
+const shutdown = (signal) => {
+  logger.info({ signal }, 'Received shutdown signal, closing server gracefully');
+  if (!server) {
+    db.pool.end().finally(() => process.exit(0));
+    return;
+  }
+  const forceTimer = setTimeout(() => {
+    logger.error('Graceful shutdown timed out, forcing exit');
+    process.exit(1);
+  }, 10000);
+  forceTimer.unref();
+
+  server.close(async () => {
+    try {
+      await db.pool.end();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (err) {
+      logger.error({ err: err.message }, 'Error closing database pool');
+      process.exit(1);
+    }
+  });
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+process.on('unhandledRejection', (reason) => {
+  logger.fatal({ err: reason instanceof Error ? reason.message : String(reason) }, 'Unhandled Rejection');
+  if (typeof logger.flush === 'function') logger.flush();
+  process.exit(1);
+});
+
+process.on('uncaughtException', (err) => {
+  logger.fatal({ err: err.message, stack: err.stack }, 'Uncaught Exception');
+  if (typeof logger.flush === 'function') logger.flush();
+  process.exit(1);
+});
 
 export default app;

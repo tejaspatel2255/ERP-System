@@ -1,3 +1,6 @@
+import { toPaise, fromPaise } from '../utils/money.js';
+import { PO_TRANSITIONS, assertTransition } from '../utils/stateMachine.js';
+import { parsePagination } from '../utils/pagination.js';
 import db, { pool } from '../models/db.js';
 import { logActivity } from './userController.js';
 import { generateDocNumber } from '../utils/generateDocNumber.js';
@@ -8,23 +11,28 @@ const GSTIN_REGEX = /^[0-9]{2}[A-Z0-9]{13}$/i;
 // Helper to determine GRN status on a Purchase Order
 const getPoGrnStatus = async (poId) => {
   const query = `
-    SELECT 
-      COALESCE(SUM(poi.qty), 0)::float AS ordered_qty,
-      COALESCE(
-        (SELECT SUM(gi.received_qty) 
-         FROM grn g 
-         JOIN grn_items gi ON g.id = gi.grn_id 
-         WHERE g.po_id = $1), 0
-      )::float AS received_qty
+    SELECT
+      poi.item_id,
+      poi.qty::float AS ordered_qty,
+      COALESCE(SUM(gi.received_qty - gi.rejected_qty), 0)::float AS accepted_qty
     FROM purchase_order_items poi
+    LEFT JOIN grn g ON g.po_id = poi.po_id
+    LEFT JOIN grn_items gi ON gi.grn_id = g.id AND gi.item_id = poi.item_id
     WHERE poi.po_id = $1
+    GROUP BY poi.item_id, poi.qty
   `;
   const res = await db.query(query, [poId]);
   if (res.rows.length === 0) return 'Pending';
-  
-  const { ordered_qty, received_qty } = res.rows[0];
-  if (received_qty === 0) return 'Not Received';
-  if (received_qty >= ordered_qty) return 'Fully Received';
+
+  let anyAccepted = false;
+  let allFull = true;
+  for (const row of res.rows) {
+    if (row.accepted_qty > 0) anyAccepted = true;
+    if (row.accepted_qty < row.ordered_qty) allFull = false;
+  }
+
+  if (!anyAccepted) return 'Not Received';
+  if (allFull) return 'Fully Received';
   return 'Partially Received';
 };
 
@@ -34,9 +42,7 @@ const getPoGrnStatus = async (poId) => {
 
 export const getVendors = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
     const search = req.query.search || '';
 
     const queryParams = [`%${search}%`];
@@ -183,9 +189,7 @@ export const deleteVendor = async (req, res, next) => {
 
 export const getPurchaseOrders = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
 
     const { status, vendorId, startDate, endDate } = req.query;
     const queryParams = [];
@@ -746,4 +750,124 @@ export default {
   getSpendByItem,
   getSpendByMonth,
   getPendingPurchaseOrders
+};
+
+
+let cachedThreshold = null;
+let cachedThresholdAt = 0;
+
+export const getApprovalThreshold = async () => {
+  const now = Date.now();
+  if (cachedThreshold !== null && now - cachedThresholdAt < 60000) {
+    return cachedThreshold;
+  }
+  try {
+    const res = await db.query(`SELECT value FROM settings WHERE key = 'po_approval_threshold'`);
+    const val = res.rows[0]?.value ?? process.env.PO_APPROVAL_THRESHOLD ?? '10000';
+    const num = Number(val);
+    cachedThreshold = Number.isFinite(num) && num > 0 ? num : 10000;
+    cachedThresholdAt = now;
+    return cachedThreshold;
+  } catch {
+    return Number(process.env.PO_APPROVAL_THRESHOLD) || 10000;
+  }
+};
+
+export const getPurchaseOrderMatch = async (req, res, next) => {
+  const { id } = req.params;
+  try {
+    const poRes = await db.query(`SELECT id, total_amount FROM purchase_orders WHERE id = $1`, [id]);
+    if (poRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Purchase order not found.' });
+    }
+    const ordered = parseFloat(poRes.rows[0].total_amount) || 0;
+
+    const recRes = await db.query(`
+      SELECT COALESCE(SUM((gi.received_qty - gi.rejected_qty) * poi.unit_price * (1 + COALESCE(poi.tax_pct, 0) / 100.0)), 0)::float AS received
+      FROM grn g
+      JOIN grn_items gi ON g.id = gi.grn_id
+      JOIN purchase_order_items poi ON poi.po_id = g.po_id AND poi.item_id = gi.item_id
+      WHERE g.po_id = $1
+    `, [id]);
+    const received = recRes.rows[0].received || 0;
+
+    const billRes = await db.query(`
+      SELECT COALESCE(SUM(total_amount), 0)::float AS billed
+      FROM vendor_invoices
+      WHERE po_id = $1 AND status <> 'Cancelled'
+    `, [id]);
+    const billed = billRes.rows[0].billed || 0;
+
+    return res.status(200).json({ success: true, ordered, received, billed });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const recordVendorPayment = async (req, res, next) => {
+  const { id } = req.params;
+  const { amount, payment_date, mode, reference_no, notes } = req.body;
+
+  let amountPaise;
+  try {
+    amountPaise = toPaise(amount, { allowNegative: false, allowZero: false });
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+
+  if (!mode) {
+    return res.status(400).json({ success: false, message: 'Payment mode is required.' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const invRes = await client.query(
+      `SELECT id, total_amount, paid_amount, status FROM vendor_invoices WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (invRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Vendor invoice not found.' });
+    }
+    const inv = invRes.rows[0];
+    if (['Cancelled', 'Paid'].includes(inv.status)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: `Cannot record payment on a ${inv.status} invoice.` });
+    }
+
+    const totalPaise = toPaise(inv.total_amount);
+    const paidPaise = toPaise(inv.paid_amount || 0);
+    const remainingPaise = totalPaise - paidPaise;
+    if (amountPaise > remainingPaise) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: `Payment amount (${fromPaise(amountPaise)}) exceeds remaining balance (${fromPaise(remainingPaise)}).`
+      });
+    }
+
+    const newPaidPaise = paidPaise + amountPaise;
+    const newStatus = newPaidPaise === totalPaise ? 'Paid' : 'Partially Paid';
+
+    const payRes = await client.query(`
+      INSERT INTO vendor_payments (invoice_id, amount, payment_date, mode, reference_no, notes, recorded_by)
+      VALUES ($1, $2, COALESCE($3::date, (now() AT TIME ZONE 'Asia/Kolkata')::date), $4, $5, $6, $7)
+      RETURNING *
+    `, [id, fromPaise(amountPaise), payment_date || null, mode, reference_no || null, notes || null, req.user.id]);
+
+    await client.query(
+      `UPDATE vendor_invoices SET paid_amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+      [fromPaise(newPaidPaise), newStatus, id]
+    );
+
+    await client.query('COMMIT');
+    await logActivity(req.user.id, 'RECORD_VENDOR_PAYMENT', 'purchase', payRes.rows[0].id, req);
+    return res.status(201).json({ success: true, payment: payRes.rows[0], invoice_status: newStatus });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    next(error);
+  } finally {
+    client.release();
+  }
 };

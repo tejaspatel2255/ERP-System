@@ -27,7 +27,10 @@ import {
   markTrainingAttendance
 } from '../controllers/hrController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 router.use(verifyToken);
 

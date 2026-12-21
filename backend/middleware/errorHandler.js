@@ -1,9 +1,11 @@
+import logger from '../utils/logger.js';
+
 /**
  * Central Error Handler Middleware
  */
 export const errorHandler = (err, req, res, next) => {
   // Always log error server-side
-  console.error(err.stack || err);
+  logger.error({ err: err.message, code: err.code, requestId: req.id }, 'Unhandled request error');
 
   let statusCode = err.statusCode || 500;
   let message = err.message || 'Internal Server Error';
@@ -38,6 +40,23 @@ export const errorHandler = (err, req, res, next) => {
       case '23503': // Foreign key violation
         statusCode = 400;
         message = 'Invalid reference. The related record does not exist or is currently in use.';
+        break;
+      case '22P02': // Invalid text representation
+        statusCode = 400;
+        message = 'Invalid input format.';
+        break;
+      case '23502': // Not null violation
+        statusCode = 400;
+        message = err.column ? `Missing required field: ${err.column}.` : 'Missing required field.';
+        break;
+      case '23514': // Check constraint violation
+        statusCode = 400;
+        message = 'Input violates a database constraint.';
+        break;
+      case '40001': // Serialization failure
+      case '40P01': // Deadlock detected
+        statusCode = 409;
+        message = 'Please retry';
         break;
     }
   }

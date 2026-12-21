@@ -2,6 +2,9 @@
   "name": "erp-nexus-root",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "description": "Root workspace for ERP Nexus",
   "scripts": {
     "install:backend": "npm install --prefix backend",

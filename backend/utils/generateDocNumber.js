@@ -6,10 +6,16 @@ import db from '../models/db.js';
  * @param {string} prefix - e.g. 'QT', 'SO', 'INV', 'PO', 'GRN', 'WO', 'NCR', 'DC', 'PS'
  * @returns {Promise<string>} e.g. 'QT-202607-0001'
  */
-export const generateDocNumber = async (client, prefix) => {
+export const generateDocNumber = async (client, prefix, timeZone = process.env.APP_TIMEZONE || 'Asia/Kolkata') => {
   const queryable = client || db;
-  const now = new Date();
-  const yearMonth = now.toISOString().slice(0, 7).replace('-', '');
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit'
+  }).formatToParts(new Date());
+  const year = parts.find((p) => p.type === 'year')?.value;
+  const month = parts.find((p) => p.type === 'month')?.value;
+  const yearMonth = `${year}${month}`;
   const docKey = `${prefix}-${yearMonth}`;
 
   const res = await queryable.query(`

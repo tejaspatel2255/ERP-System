@@ -60,32 +60,71 @@ export const getBOMById = async (req, res, next) => {
 
 export const updateBOM = async (req, res, next) => {
   const { id } = req.params;
-  const { notes, items, is_active } = req.body;
+  const { version, is_active, items } = req.body;
+
+  if (items !== undefined) {
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ success: false, message: 'BOM items array cannot be empty.' });
+    }
+    const seen = new Set();
+    for (const item of items) {
+      const qty = Number(item.qty_required);
+      if (!item.raw_material_id || !Number.isFinite(qty) || qty <= 0 || !item.unit?.trim()) {
+        return res.status(400).json({ success: false, message: 'Each BOM item requires raw_material_id, qty_required > 0, and unit.' });
+      }
+      if (seen.has(String(item.raw_material_id))) {
+        return res.status(400).json({ success: false, message: 'Duplicate raw_material_id in BOM items.' });
+      }
+      seen.add(String(item.raw_material_id));
+    }
+  }
+
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
-    const woCheck = await client.query(`SELECT COUNT(*)::int AS cnt FROM work_orders WHERE bom_id = $1 AND status NOT IN ('Completed','Cancelled')`, [id]);
-    const bomRes = await client.query(`SELECT * FROM bom WHERE id = $1`, [id]);
-    if (!bomRes.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'BOM not found.' }); }
-    const existing = bomRes.rows[0];
-    if (woCheck.rows[0].cnt > 0) {
-      const vRes = await client.query(`SELECT COALESCE(MAX(CAST(version AS INTEGER)), 0)::int AS mv FROM bom WHERE finished_item_id = $1`, [existing.finished_item_id]);
-      const nextVer = (vRes.rows[0].mv || 0) + 1;
-      if (is_active) await client.query(`UPDATE bom SET is_active = FALSE WHERE finished_item_id = $1`, [existing.finished_item_id]);
-      const newBom = await client.query(`INSERT INTO bom (finished_item_id, version, is_active, notes) VALUES ($1,$2,$3,$4) RETURNING *`, [existing.finished_item_id, String(nextVer), is_active || false, notes]);
-      for (const item of (items || [])) await client.query(`INSERT INTO bom_items (bom_id, raw_material_id, qty_required, unit) VALUES ($1,$2,$3,$4)`, [newBom.rows[0].id, item.raw_material_id, parseFloat(item.qty_required), item.unit]);
-      await client.query('COMMIT');
-      return res.status(200).json({ success: true, message: 'New BOM version created (active WOs exist).', bom: newBom.rows[0] });
+    const bomRes = await client.query(`SELECT * FROM bom WHERE id = $1 FOR UPDATE`, [id]);
+    if (bomRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'BOM not found.' });
     }
-    if (is_active) await client.query(`UPDATE bom SET is_active = FALSE WHERE finished_item_id = $1 AND id != $2`, [existing.finished_item_id, id]);
-    await client.query(`UPDATE bom SET notes = $1, is_active = $2, updated_at = NOW() WHERE id = $3`, [notes, is_active || false, id]);
-    if (items?.length) {
+    const bom = bomRes.rows[0];
+    if (items) {
+      for (const item of items) {
+        if (String(item.raw_material_id) === String(bom.finished_item_id)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ success: false, message: 'raw_material_id cannot equal finished_item_id.' });
+        }
+      }
+    }
+
+    const updated = await client.query(`
+      UPDATE bom
+      SET version = COALESCE($1, version),
+          is_active = COALESCE($2, is_active),
+          updated_at = NOW()
+      WHERE id = $3
+      RETURNING *
+    `, [version || null, typeof is_active === 'boolean' ? is_active : null, id]);
+
+    if (items) {
       await client.query(`DELETE FROM bom_items WHERE bom_id = $1`, [id]);
-      for (const item of items) await client.query(`INSERT INTO bom_items (bom_id, raw_material_id, qty_required, unit) VALUES ($1,$2,$3,$4)`, [id, item.raw_material_id, parseFloat(item.qty_required), item.unit]);
+      for (const item of items) {
+        await client.query(`
+          INSERT INTO bom_items (bom_id, raw_material_id, qty_required, unit)
+          VALUES ($1, $2, $3, $4)
+        `, [id, item.raw_material_id, Number(item.qty_required), item.unit.trim()]);
+      }
     }
+
     await client.query('COMMIT');
-    return res.status(200).json({ success: true, message: 'BOM updated.' });
-  } catch (e) { await client.query('ROLLBACK'); next(e); } finally { client.release(); }
+    await logActivity(req.user.id, 'UPDATE_BOM', 'production', id, req);
+    return res.status(200).json({ success: true, bom: updated.rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    next(e);
+  } finally {
+    client.release();
+  }
 };
 
 export const activateBOM = async (req, res, next) => {
@@ -249,89 +288,217 @@ export const getWorkOrderById = async (req, res, next) => {
 export const startWorkOrder = async (req, res, next) => {
   const { id } = req.params;
   try {
-    const check = await db.query(`SELECT status, asset_id FROM work_orders WHERE id = $1`, [id]);
-    if (!check.rows.length) return res.status(404).json({ success: false, message: 'WO not found.' });
-    if (['Completed', 'Cancelled'].includes(check.rows[0].status)) return res.status(400).json({ success: false, message: `Cannot start a ${check.rows[0].status} WO.` });
-    const warning = await getAssetWarning(db, check.rows[0].asset_id);
-    const result = await db.query(`UPDATE work_orders SET status = 'In Progress', actual_start = CURRENT_DATE, updated_at = NOW() WHERE id = $1 RETURNING *`, [id]);
-    await logActivity(req.user.id, 'START_WORK_ORDER', 'production', id, req);
-    return res.status(200).json({ success: true, workOrder: result.rows[0], warning });
+    const resWo = await db.query(`
+      UPDATE work_orders
+      SET status = 'In Progress',
+          actual_start = COALESCE(actual_start, NOW()),
+          updated_at = NOW()
+      WHERE id = $1 AND status = 'Pending'
+      RETURNING *
+    `, [id]);
+    if (resWo.rows.length === 0) {
+      return res.status(400).json({ success: false, message: 'Work order must be in Pending status to start.' });
+    }
+    await logActivity(req.user.id, 'START_WO', 'production', id, req);
+    return res.status(200).json({ success: true, work_order: resWo.rows[0] });
   } catch (e) { next(e); }
 };
 
 export const completeWorkOrder = async (req, res, next) => {
   const { id } = req.params;
   const { produced_qty } = req.body;
-  if (!produced_qty || parseFloat(produced_qty) <= 0) return res.status(400).json({ success: false, message: 'produced_qty > 0 required.' });
+
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
-    const woRes = await client.query(`SELECT * FROM work_orders WHERE id = $1`, [id]);
-    if (!woRes.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, message: 'WO not found.' }); }
+    const woRes = await client.query(`SELECT * FROM work_orders WHERE id = $1 FOR UPDATE`, [id]);
+    if (woRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Work order not found.' });
+    }
     const wo = woRes.rows[0];
-    if (wo.status === 'Completed') { await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: 'Work Order is already completed.' }); }
-    const warning = await getAssetWarning(client, wo.asset_id);
-    const bomRes = await client.query(`SELECT finished_item_id FROM bom WHERE id = $1`, [wo.bom_id]);
-    const finishedItemId = bomRes.rows[0]?.finished_item_id;
-    await client.query(`
-      INSERT INTO qc_final (work_order_id, inspection_date, result, notes)
-      VALUES ($1, CURRENT_DATE, 'Pending', 'Awaiting final-product QC approval.')
-    `, [id]);
-    const matCostRes = await client.query(`
-      SELECT COALESCE(SUM(mc.qty_issued * COALESCE((SELECT poi.unit_price FROM purchase_order_items poi JOIN purchase_orders po ON poi.po_id = po.id WHERE poi.item_id = mc.item_id AND po.approval_status = 'Approved' ORDER BY po.po_date DESC LIMIT 1), 0)), 0)::float AS material_cost
-      FROM material_consumption mc WHERE mc.work_order_id = $1
-    `, [id]);
-    const materialCost = matCostRes.rows[0].material_cost;
-    await client.query(`
-      INSERT INTO production_costs (work_order_id, material_cost, labor_cost, overhead_cost, total_cost) VALUES ($1,$2,0,0,$2)
-      ON CONFLICT (work_order_id) DO UPDATE SET material_cost = $2, total_cost = $2 + production_costs.labor_cost + production_costs.overhead_cost, updated_at = NOW()
-    `, [id, materialCost]);
-    await client.query(`UPDATE work_orders SET status = 'Completed', wo_qc_status = 'Pending', actual_end = CURRENT_DATE, produced_qty = $1, updated_at = NOW() WHERE id = $2`, [parseFloat(produced_qty), id]);
+    if (wo.status !== 'In Progress') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Only In Progress work orders can be completed.' });
+    }
+
+    const qty = produced_qty !== undefined && produced_qty !== null ? Number(produced_qty) : parseFloat(wo.planned_qty);
+    const maxAllowed = parseFloat(wo.planned_qty) * 1.1;
+    if (!Number.isFinite(qty) || qty <= 0 || qty > maxAllowed + 1e-9) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: `produced_qty must be > 0 and <= ${maxAllowed.toFixed(4)}.` });
+    }
+
+    const updated = await client.query(`
+      UPDATE work_orders
+      SET status = 'Completed', produced_qty = $1, actual_end = NOW(), updated_at = NOW()
+      WHERE id = $2
+      RETURNING *
+    `, [qty, id]);
+
     await client.query('COMMIT');
-    await logActivity(req.user.id, 'COMPLETE_WORK_ORDER', 'production', id, req);
-    return res.status(200).json({ success: true, message: 'Work Order completed. Awaiting final QC approval.', warning });
-  } catch (e) { await client.query('ROLLBACK'); next(e); } finally { client.release(); }
+    await logActivity(req.user.id, 'COMPLETE_WO', 'production', id, req);
+    return res.status(200).json({ success: true, work_order: updated.rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    next(e);
+  } finally {
+    client.release();
+  }
 };
 
 export const cancelWorkOrder = async (req, res, next) => {
   const { id } = req.params;
+  const client = await db.pool.connect();
   try {
-    const current = await db.query(`SELECT asset_id FROM work_orders WHERE id = $1`, [id]);
-    if (!current.rows.length) return res.status(400).json({ success: false, message: 'Cannot cancel this WO.' });
-    const warning = await getAssetWarning(db, current.rows[0].asset_id);
-    const result = await db.query(`UPDATE work_orders SET status = 'Cancelled', updated_at = NOW() WHERE id = $1 AND status NOT IN ('Completed','Cancelled') RETURNING *`, [id]);
-    if (!result.rows.length) return res.status(400).json({ success: false, message: 'Cannot cancel this WO.' });
-    await logActivity(req.user.id, 'CANCEL_WORK_ORDER', 'production', id, req);
-    return res.status(200).json({ success: true, workOrder: result.rows[0], warning });
-  } catch (e) { next(e); }
+    await client.query('BEGIN');
+    const woRes = await client.query(`SELECT * FROM work_orders WHERE id = $1 FOR UPDATE`, [id]);
+    if (woRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Work order not found.' });
+    }
+    const wo = woRes.rows[0];
+    if (wo.status === 'Completed' || wo.status === 'Cancelled') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: `Cannot cancel a ${wo.status} work order.` });
+    }
+
+    const qcCheck = await client.query(`SELECT 1 FROM qc_final WHERE work_order_id = $1 LIMIT 1`, [id]);
+    if (qcCheck.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Cannot cancel work order with produced stock in QC.' });
+    }
+
+    const consumptions = await client.query(
+      `SELECT item_id, SUM(qty_issued)::float AS total_issued FROM material_consumption WHERE work_order_id = $1 GROUP BY item_id ORDER BY item_id`,
+      [id]
+    );
+    for (const row of consumptions.rows) {
+      if (row.total_issued > 0) {
+        await client.query(`SELECT id FROM items WHERE id = $1 FOR UPDATE`, [row.item_id]);
+        await client.query(
+          `UPDATE items SET current_stock = current_stock + $1, updated_at = NOW() WHERE id = $2`,
+          [row.total_issued, row.item_id]
+        );
+        await client.query(`
+          INSERT INTO stock_transactions (item_id, transaction_type, qty, reference_type, reference_id, date, notes, created_by)
+          VALUES ($1, 'IN', $2, 'WO Cancel', $3, CURRENT_DATE, $4, $5)
+        `, [row.item_id, row.total_issued, id, `WO Cancel: ${wo.wo_no}`, req.user.id]);
+      }
+    }
+
+    const updated = await client.query(
+      `UPDATE work_orders SET status = 'Cancelled', updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [id]
+    );
+
+    await client.query('COMMIT');
+    await logActivity(req.user.id, 'CANCEL_WO', 'production', id, req);
+    return res.status(200).json({ success: true, work_order: updated.rows[0] });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    next(e);
+  } finally {
+    client.release();
+  }
 };
 
 // MATERIAL CONSUMPTION
 export const issueToWorkOrder = async (req, res, next) => {
-  const { work_order_id, item_id, qty_issued } = req.body;
-  if (!work_order_id || !item_id || !qty_issued || parseFloat(qty_issued) <= 0) return res.status(400).json({ success: false, message: 'work_order_id, item_id, qty_issued > 0 required.' });
+  const { work_order_id, item_id, qty_issued, over_issue_reason } = req.body;
+  const qty = Number(qty_issued);
+  if (!work_order_id || !item_id || !Number.isFinite(qty) || qty <= 0) {
+    return res.status(400).json({ success: false, message: 'work_order_id, item_id, and qty_issued > 0 are required.' });
+  }
+
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
-    const qty = parseFloat(qty_issued);
-    const woRes = await client.query(`SELECT * FROM work_orders WHERE id = $1`, [work_order_id]);
-    if (!woRes.rows.length || !['Pending', 'In Progress'].includes(woRes.rows[0].status)) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: 'WO must be Pending or In Progress.' }); }
+
+    const woRes = await client.query(`SELECT * FROM work_orders WHERE id = $1 FOR UPDATE`, [work_order_id]);
+    if (woRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Work order not found.' });
+    }
     const wo = woRes.rows[0];
-    const planRes = await client.query(`SELECT (bi.qty_required * $1) AS total_required FROM bom_items bi WHERE bi.bom_id = $2 AND bi.raw_material_id = $3`, [wo.planned_qty, wo.bom_id, item_id]);
-    const issuedRes = await client.query(`SELECT COALESCE(SUM(qty_issued), 0)::float AS total_issued FROM material_consumption WHERE work_order_id = $1 AND item_id = $2`, [work_order_id, item_id]);
-    const totalRequired = parseFloat(planRes.rows[0]?.total_required || 0);
-    const alreadyIssued = parseFloat(issuedRes.rows[0].total_issued);
-    const remaining = totalRequired - alreadyIssued;
-    if (qty > remaining && remaining > 0) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: `Issue qty (${qty}) exceeds remaining requirement (${remaining.toFixed(4)}).` }); }
-    const stockRes = await client.query(`SELECT current_stock, name FROM items WHERE id = $1`, [item_id]);
-    if (parseFloat(stockRes.rows[0].current_stock) < qty) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, message: `Insufficient stock for ${stockRes.rows[0].name}.` }); }
-    await client.query(`UPDATE items SET current_stock = current_stock - $1, updated_at = NOW() WHERE id = $2`, [qty, item_id]);
-    await client.query(`INSERT INTO stock_transactions (item_id, transaction_type, qty, reference_type, reference_id, date, notes, created_by) VALUES ($1,'OUT',$2,'WorkOrder',$3,CURRENT_DATE,$4,$5)`, [item_id, qty, work_order_id, `Issue to ${wo.wo_no}`, req.user.id]);
-    const mcRes = await client.query(`INSERT INTO material_consumption (work_order_id, item_id, qty_issued, issued_by) VALUES ($1,$2,$3,$4) RETURNING *`, [work_order_id, item_id, qty, req.user.id]);
+    if (!['Pending', 'In Progress'].includes(wo.status)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: `Cannot issue materials to a ${wo.status} work order.` });
+    }
+
+    const bomItemRes = await client.query(
+      `SELECT qty_required FROM bom_items WHERE bom_id = $1 AND raw_material_id = $2`,
+      [wo.bom_id, item_id]
+    );
+    if (bomItemRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Item is not in the work order BOM.' });
+    }
+
+    const requiredTotal = parseFloat(bomItemRes.rows[0].qty_required) * parseFloat(wo.planned_qty);
+    const issuedSoFarRes = await client.query(
+      `SELECT COALESCE(SUM(qty_issued), 0)::float AS issued FROM material_consumption WHERE work_order_id = $1 AND item_id = $2`,
+      [work_order_id, item_id]
+    );
+    const issuedSoFar = issuedSoFarRes.rows[0].issued;
+    const remaining = Math.max(0, requiredTotal - issuedSoFar);
+
+    if (qty > remaining + 1e-9) {
+      const canApproveOverIssue = Array.isArray(req.user?.roles) && req.user.roles.includes('Admin')
+        || (Array.isArray(req.user?.permissions) && req.user.permissions.some((p) => p.module_name === 'production' && p.action === 'approve'));
+      const maxWithOver = requiredTotal * 1.1 - issuedSoFar;
+      if (!over_issue_reason || !canApproveOverIssue || qty > maxWithOver + 1e-9) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          message: `Requested qty (${qty}) exceeds remaining BOM requirement (${remaining.toFixed(4)}).`
+        });
+      }
+    }
+
+    const stockRes = await client.query(
+      `SELECT id, current_stock, avg_cost, name FROM items WHERE id = $1 FOR UPDATE`,
+      [item_id]
+    );
+    if (stockRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Item not found.' });
+    }
+    const item = stockRes.rows[0];
+    if (qty > parseFloat(item.current_stock)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient stock for ${item.name}. Available: ${item.current_stock}, Requested: ${qty}`
+      });
+    }
+
+    const unitCost = parseFloat(item.avg_cost) || 0;
+    const mcRes = await client.query(`
+      INSERT INTO material_consumption (work_order_id, item_id, qty_issued, unit_cost, issued_by, issued_at)
+      VALUES ($1, $2, $3, $4, $5, NOW())
+      RETURNING *
+    `, [work_order_id, item_id, qty, unitCost, req.user.id]);
+
+    await client.query(`
+      INSERT INTO stock_transactions (item_id, transaction_type, qty, reference_type, reference_id, date, notes, created_by)
+      VALUES ($1, 'OUT', $2, 'WorkOrder', $3, CURRENT_DATE, $4, $5)
+    `, [item_id, qty, work_order_id, over_issue_reason ? `WO Issue (Over-issue: ${over_issue_reason})` : `WO Issue: ${wo.wo_no}`, req.user.id]);
+
+    await client.query(
+      `UPDATE items SET current_stock = current_stock - $1, updated_at = NOW() WHERE id = $2`,
+      [qty, item_id]
+    );
+
     await client.query('COMMIT');
     await logActivity(req.user.id, 'ISSUE_TO_WO', 'production', work_order_id, req);
     return res.status(201).json({ success: true, consumption: mcRes.rows[0] });
-  } catch (e) { await client.query('ROLLBACK'); next(e); } finally { client.release(); }
+  } catch (e) {
+    await client.query('ROLLBACK');
+    next(e);
+  } finally {
+    client.release();
+  }
 };
 
 export const getConsumptionByWO = async (req, res, next) => {

@@ -25,7 +25,10 @@ import {
   rejectUser
 } from '../controllers/userController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 // Input Validations
 const createUserValidation = [

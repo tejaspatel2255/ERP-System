@@ -624,26 +624,30 @@ export const getSelfLeaveApplications = async (req, res, next) => {
 
 export const getTrainingSessions = async (req, res, next) => {
   try {
-    await db.query(`
-      UPDATE training_sessions
-      SET status = CASE
-        WHEN scheduled_date::date < CURRENT_DATE THEN 'Completed'
-        WHEN scheduled_date::date = CURRENT_DATE THEN 'Ongoing'
-        ELSE 'Scheduled'
-      END,
-      updated_at = NOW()
-      WHERE status IN ('Scheduled', 'Ongoing')
-    `);
-
     const result = await db.query(`
-      SELECT ts.*,
-             (SELECT COUNT(*)::int FROM training_attendance ta WHERE ta.session_id = ts.id) AS assigned_count,
-             (SELECT COUNT(*)::int FROM training_attendance ta WHERE ta.session_id = ts.id AND ta.status = 'Completed') AS completed_count
+      SELECT
+        ts.id,
+        ts.title,
+        ts.description,
+        ts.trainer,
+        ts.session_date,
+        ts.duration_hours,
+        ts.location,
+        ts.created_by,
+        ts.created_at,
+        ts.updated_at,
+        CASE
+          WHEN ts.status = 'Cancelled' THEN 'Cancelled'
+          WHEN ts.session_date < (now() AT TIME ZONE 'Asia/Kolkata')::date THEN 'Completed'
+          ELSE ts.status
+        END AS status
       FROM training_sessions ts
-      ORDER BY ts.scheduled_date DESC
+      ORDER BY ts.session_date DESC
     `);
     return res.status(200).json({ success: true, sessions: result.rows });
-  } catch (e) { next(e); }
+  } catch (e) {
+    next(e);
+  }
 };
 
 export const createTrainingSession = async (req, res, next) => {

@@ -1191,6 +1191,93 @@ FROM users u, roles r
 WHERE u.email = 'admin@erp.com' AND r.name = 'Admin'
 ON CONFLICT (user_id, role_id) DO NOTHING;
 
+-- 1190+
+-- Phase 3 Inventory Integrity mirrors
+ALTER TABLE items ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS avg_cost NUMERIC(15,4) NOT NULL DEFAULT 0;
+ALTER TABLE material_consumption ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(15,4) NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stock_issues (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    issue_no VARCHAR(50) UNIQUE NOT NULL,
+    issue_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    issued_to VARCHAR(255),
+    reference_type VARCHAR(50),
+    reference_id UUID,
+    notes TEXT,
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS stock_issue_items (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    issue_id UUID NOT NULL REFERENCES stock_issues(id) ON DELETE CASCADE,
+    item_id UUID NOT NULL REFERENCES items(id) ON DELETE RESTRICT,
+    qty NUMERIC(15,4) NOT NULL CHECK (qty > 0),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_grn_items_unique_pair ON grn_items(grn_id, item_id);
+
+-- Phase 4 Sales & Finance mirrors
+ALTER TABLE quotation_items ADD COLUMN IF NOT EXISTS tax_amount NUMERIC(15,2) NOT NULL DEFAULT 0;
+ALTER TABLE sales_order_items ADD COLUMN IF NOT EXISTS tax_amount NUMERIC(15,2) NOT NULL DEFAULT 0;
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS tax_amount NUMERIC(15,2) NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(20);
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS payment_terms_days INT NOT NULL DEFAULT 30;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS is_reversal BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS reversed_payment_id UUID REFERENCES payments(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_order_active ON invoices(order_id) WHERE status <> 'Voided' AND order_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_orders_quotation_active ON sales_orders(quotation_id) WHERE status <> 'Cancelled' AND quotation_id IS NOT NULL;
+INSERT INTO settings (key, value) VALUES ('app_timezone', 'Asia/Kolkata') ON CONFLICT (key) DO NOTHING;
+
+-- Phase 5 Purchase Controls mirrors
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS notes TEXT;
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS payment_terms VARCHAR(100);
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS delivery_address TEXT;
+ALTER TABLE purchase_orders ADD COLUMN IF NOT EXISTS threshold_used NUMERIC(15,2);
+ALTER TABLE vendor_invoices ADD COLUMN IF NOT EXISTS due_date DATE;
+ALTER TABLE vendor_invoices ADD COLUMN IF NOT EXISTS tds_amount NUMERIC(15,2) NOT NULL DEFAULT 0;
+ALTER TABLE vendor_invoices ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(15,2) NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS purchase_order_history (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    po_id UUID NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    from_status VARCHAR(50),
+    to_status VARCHAR(50) NOT NULL,
+    actor UUID REFERENCES users(id) ON DELETE SET NULL,
+    note TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS vendor_payments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    invoice_id UUID NOT NULL REFERENCES vendor_invoices(id) ON DELETE CASCADE,
+    amount NUMERIC(15,2) NOT NULL CHECK (amount > 0),
+    payment_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    mode VARCHAR(50) NOT NULL,
+    reference_no VARCHAR(100),
+    notes TEXT,
+    recorded_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+INSERT INTO settings (key, value) VALUES ('invoice_tolerance_pct', '2') ON CONFLICT (key) DO NOTHING;
+
+-- Phase 6 Workflow Fixes mirrors
+CREATE TABLE IF NOT EXISTS holidays (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    date DATE UNIQUE NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_qc_final_one_pending_per_wo ON qc_final(work_order_id) WHERE result = 'Pending';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pod_one_per_challan ON proof_of_delivery(challan_id);
+INSERT INTO permissions (module_name, action) VALUES ('qc', 'approve') ON CONFLICT (module_name, action) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('weekly_off_days', '0') ON CONFLICT (key) DO NOTHING;
+
 -- 4. Seed Permissions
 INSERT INTO permissions (module_name, action) VALUES
 -- Auth & Roles

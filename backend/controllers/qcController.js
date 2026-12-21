@@ -27,18 +27,20 @@ export const getRawMaterialQC = async (req, res, next) => {
 
 export const createRawMaterialQC = async (req, res, next) => {
   const { grn_id, item_id, result, rejection_qty, notes } = req.body;
-  if (!grn_id || !item_id || !result) return res.status(400).json({ success: false, message: 'grn_id, item_id, result required.' });
+  if (!grn_id || !item_id) return res.status(400).json({ success: false, message: 'grn_id and item_id are required.' });
+  if (result && result !== 'Pending') {
+    return res.status(400).json({ success: false, message: 'Raw-material QC can only be created with result Pending. Use the approve endpoint to Pass or Fail.' });
+  }
 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
     const rejQty = parseFloat(rejection_qty || 0);
 
-    // Insert QC record
     const qcRes = await client.query(`
       INSERT INTO qc_raw_material (grn_id, item_id, inspected_by, inspection_date, result, rejection_qty, notes)
-      VALUES ($1,$2,$3,CURRENT_DATE,$4,$5,$6) RETURNING *
-    `, [grn_id, item_id, req.user.id, result, rejQty, notes]);
+      VALUES ($1,$2,$3,CURRENT_DATE,'Pending',$4,$5) RETURNING *
+    `, [grn_id, item_id, req.user.id, rejQty, notes || null]);
     const qcId = qcRes.rows[0].id;
 
     await client.query('COMMIT');
@@ -58,14 +60,16 @@ export const approveRawMaterialQC = async (req, res, next) => {
   try {
     await client.query('BEGIN');
     const qcRes = await client.query(`
-      SELECT qc.*, gi.id AS grn_item_id, gi.received_qty, gi.qc_status,
-             g.grn_no, i.name AS item_name
+      SELECT qc.*, gi.id AS grn_item_id, gi.received_qty, gi.rejected_qty, gi.qc_status,
+             g.grn_no, g.po_id, i.name AS item_name, i.current_stock, i.avg_cost,
+             COALESCE(poi.unit_price, 0)::float AS po_unit_price
       FROM qc_raw_material qc
       JOIN grn_items gi ON gi.grn_id = qc.grn_id AND gi.item_id = qc.item_id
       JOIN grn g ON g.id = qc.grn_id
       JOIN items i ON i.id = qc.item_id
+      LEFT JOIN purchase_order_items poi ON poi.po_id = g.po_id AND poi.item_id = qc.item_id
       WHERE qc.id = $1
-      FOR UPDATE
+      FOR UPDATE OF qc, i
     `, [id]);
     if (!qcRes.rows.length) {
       await client.query('ROLLBACK');
@@ -88,17 +92,35 @@ export const approveRawMaterialQC = async (req, res, next) => {
     `, [qcResult, req.user.id, notes || null, id]);
 
     if (passed) {
-      const qty = parseFloat(qc.received_qty);
-      if (qty > 0) {
+      const receivedQty = parseFloat(qc.received_qty) || 0;
+      const rejectedQty = parseFloat(qc.rejected_qty) || 0;
+      const acceptedQty = Math.max(0, Math.round((receivedQty - rejectedQty) * 10000) / 10000);
+
+      if (acceptedQty > 0) {
+        const oldStock = parseFloat(qc.current_stock) || 0;
+        const oldAvgCost = parseFloat(qc.avg_cost) || 0;
+        const poUnitPrice = parseFloat(qc.po_unit_price) || 0;
+        const newAvgCost = poUnitPrice > 0 && (oldStock + acceptedQty) > 0
+          ? Math.round((((oldStock * oldAvgCost) + (acceptedQty * poUnitPrice)) / (oldStock + acceptedQty)) * 10000) / 10000
+          : oldAvgCost;
+
         await client.query(`
           INSERT INTO stock_transactions (item_id, transaction_type, qty, reference_type, reference_id, date, notes, created_by)
           VALUES ($1, 'IN', $2, 'GRN', $3, CURRENT_DATE, $4, $5)
-        `, [qc.item_id, qty, qc.grn_id, `QC Passed: ${qc.grn_no}`, req.user.id]);
+        `, [qc.item_id, acceptedQty, qc.grn_id, `QC Passed: ${qc.grn_no}`, req.user.id]);
         await client.query(`
-          UPDATE items SET current_stock = current_stock + $1, updated_at = NOW() WHERE id = $2
-        `, [qty, qc.item_id]);
+          UPDATE items SET current_stock = current_stock + $1, avg_cost = $2, updated_at = NOW() WHERE id = $3
+        `, [acceptedQty, newAvgCost, qc.item_id]);
       }
       await client.query(`UPDATE grn_items SET qc_status = 'Passed', updated_at = NOW() WHERE id = $1`, [qc.grn_item_id]);
+
+      if (rejectedQty > 0) {
+        const ncrNo = await generateDocNumber(client, 'NCR');
+        await client.query(`
+          INSERT INTO ncr (ncr_no, source_type, source_id, defect_description, status, raised_by)
+          VALUES ($1, 'raw', $2, $3, 'Open', $4)
+        `, [ncrNo, qc.grn_item_id, `Partial rejection (${rejectedQty}) for ${qc.item_name} on GRN ${qc.grn_no}.`, req.user.id]);
+      }
     } else {
       await client.query(`UPDATE grn_items SET qc_status = 'Failed', updated_at = NOW() WHERE id = $1`, [qc.grn_item_id]);
       const ncrNo = await generateDocNumber(client, 'NCR');
@@ -176,20 +198,27 @@ export const getFinalQC = async (req, res, next) => {
 
 export const createFinalQC = async (req, res, next) => {
   const { work_order_id, result, notes } = req.body;
-  if (!work_order_id || !result) return res.status(400).json({ success: false, message: 'work_order_id, result required.' });
-  const client = await db.pool.connect();
-  try {
-    await client.query('BEGIN');
-    const qcRes = await client.query(`
-      INSERT INTO qc_final (work_order_id, inspected_by, inspection_date, result, notes)
-      VALUES ($1,$2,CURRENT_DATE,$3,$4) RETURNING *
-    `, [work_order_id, req.user.id, result, notes]);
-    const qcId = qcRes.rows[0].id;
+  if (!work_order_id) {
+    return res.status(400).json({ success: false, message: 'work_order_id is required.' });
+  }
+  if (result && result !== 'Pending') {
+    return res.status(400).json({ success: false, message: 'Final QC can only be created with result Pending. Use the approve endpoint to Pass or Fail.' });
+  }
 
-    await client.query('COMMIT');
-    await logActivity(req.user.id, 'CREATE_FINAL_QC', 'qc', qcId, req);
+  try {
+    const qcRes = await db.query(`
+      INSERT INTO qc_final (work_order_id, inspected_by, inspection_date, result, notes)
+      VALUES ($1, $2, CURRENT_DATE, 'Pending', $3)
+      RETURNING *
+    `, [work_order_id, req.user.id, notes || null]);
+    await logActivity(req.user.id, 'CREATE_FINAL_QC', 'qc', qcRes.rows[0].id, req);
     return res.status(201).json({ success: true, record: qcRes.rows[0] });
-  } catch (e) { await client.query('ROLLBACK'); next(e); } finally { client.release(); }
+  } catch (e) {
+    if (e.code === '23505') {
+      return res.status(409).json({ success: false, message: 'A Pending Final QC record already exists for this work order.' });
+    }
+    next(e);
+  }
 };
 
 export const approveFinalQC = async (req, res, next) => {

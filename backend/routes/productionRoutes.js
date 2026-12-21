@@ -8,7 +8,10 @@ import {
   getCosting, updateCosting
 } from '../controllers/productionController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 router.use(verifyToken);
 
 // BOM

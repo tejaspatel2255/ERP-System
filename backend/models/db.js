@@ -1,27 +1,31 @@
 import dotenv from 'dotenv';
+import pg from 'pg';
+import logger from '../utils/logger.js';
+
 dotenv.config();
 
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
+const { Pool } = pg;
 
-const { Pool } = require('pg');
+const sslConfig = {
+  rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false'
+};
+
+if (process.env.DB_SSL_CA) {
+  sslConfig.ca = process.env.DB_SSL_CA.replace(/\\n/g, '\n');
+}
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true'
-  },
+  ssl: sslConfig,
   max: 10,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
-});
-
-pool.on('connect', () => {
-  console.log('Database connected successfully');
+  statement_timeout: 15000,
+  idle_in_transaction_session_timeout: 30000
 });
 
 pool.on('error', (err) => {
-  console.error('Unexpected error on idle client', err);
+  logger.error({ err: err.message }, 'Unexpected error on idle database client');
 });
 
 const query = async (text, params) => {
@@ -30,17 +34,14 @@ const query = async (text, params) => {
     const res = await pool.query(text, params);
     const duration = Date.now() - start;
     if (duration > 1000) {
-      console.warn('Slow query detected', { text, duration });
+      logger.warn({ text, duration }, 'Slow query detected');
     }
     return res;
   } catch (error) {
-    console.error('Database query execution failed:', { text, error: error.message });
+    logger.error({ text, error: error.message }, 'Database query execution failed');
     throw error;
   }
 };
-
-const module = { exports: {} };
-module.exports = { query, pool };
 
 export { query, pool };
 export default { query, pool };

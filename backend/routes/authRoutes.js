@@ -4,7 +4,10 @@ import rateLimit from 'express-rate-limit';
 import { login, refresh, logout, me, register, changePassword } from '../controllers/authController.js';
 import { verifyToken } from '../middleware/auth.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 // Rate limiting for sensitive authentication endpoints (10 attempts / 15 mins in prod)
 const authLimiter = rateLimit({

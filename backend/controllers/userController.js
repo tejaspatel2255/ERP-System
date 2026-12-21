@@ -2,6 +2,7 @@ import bcryptjs from 'bcryptjs';
 import { validationResult } from 'express-validator';
 import db from '../models/db.js';
 import { validatePasswordPolicy } from '../utils/passwordPolicy.js';
+import { parsePagination } from '../utils/pagination.js';
 
 const isAdminCaller = (req) => Array.isArray(req.user?.roles) && req.user.roles.includes('Admin');
 
@@ -25,7 +26,7 @@ const isLastActiveAdmin = async (client, targetUserId) => {
  */
 export const logActivity = async (userId, action, moduleName, recordId, req) => {
   try {
-    const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+    const ipAddress = req?.ip || '';
     const queryText = `
       INSERT INTO activity_logs (user_id, action, module, record_id, ip_address)
       VALUES ($1, $2, $3, $4, $5)
@@ -43,9 +44,7 @@ export const logActivity = async (userId, action, moduleName, recordId, req) => 
 export const getUsers = async (req, res, next) => {
   try {
     // Pagination & Search query params
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
     const search = req.query.search || '';
     const departmentId = req.query.departmentId || null;
     const roleId = req.query.roleId || null;
@@ -612,9 +611,7 @@ export const setRolePermissions = async (req, res, next) => {
  */
 export const getActivityLogs = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 50;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 50, maxLimit: 100 });
 
     const moduleFilter = req.query.module || null;
     const userIdFilter = req.query.userId || null;
@@ -641,8 +638,7 @@ export const getActivityLogs = async (req, res, next) => {
 
     if (endDate) {
       queryParams.push(endDate);
-      // add 1 day to make range inclusive
-      whereClauses.push(`al.created_at <= $${queryParams.length}::timestamptz`);
+      whereClauses.push(`al.created_at < $${queryParams.length}::date + 1`);
     }
 
     const whereString = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';

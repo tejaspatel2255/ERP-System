@@ -15,7 +15,10 @@ import {
   submitReview
 } from '../controllers/designController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 const uploadDesign = createUpload({ maxSizeMB: 20, allowDwg: true });
 
@@ -31,7 +34,7 @@ const requireDesignReviewPermission = (req, res, next) => {
   const canReview = permissions.some(
     (perm) =>
       perm.module_name === 'design' &&
-      (perm.action === 'review' || perm.action === 'edit')
+      perm.action === 'review'
   );
 
   if (!canReview) {

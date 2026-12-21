@@ -1,3 +1,6 @@
+import { toPaise, fromPaise, computeLineTotals } from '../utils/money.js';
+import { QUOTATION_TRANSITIONS, SALES_ORDER_TRANSITIONS, INVOICE_TRANSITIONS, assertTransition } from '../utils/stateMachine.js';
+import { parsePagination } from '../utils/pagination.js';
 import db, { pool } from '../models/db.js';
 import { logActivity } from './userController.js';
 import { generateDocNumber } from '../utils/generateDocNumber.js';
@@ -12,9 +15,7 @@ export { generateDocNumber };
 
 export const getCustomers = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
     const search = req.query.search || '';
 
     const queryParams = [`%${search}%`];
@@ -165,9 +166,7 @@ export const deleteCustomer = async (req, res, next) => {
 
 export const getQuotations = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
 
     const { status, customerId, startDate, endDate, search } = req.query;
     const queryParams = [];
@@ -496,9 +495,7 @@ export const convertQuotationToOrder = async (req, res, next) => {
 
 export const getOrders = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
 
     const { status, customerId } = req.query;
     const queryParams = [];
@@ -617,9 +614,7 @@ export const updateOrderStatus = async (req, res, next) => {
 
 export const getInvoices = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 25;
-    const offset = (page - 1) * limit;
+    const { page, limit, offset } = parsePagination(req, { defaultLimit: 25, maxLimit: 100 });
 
     const { status, customerId } = req.query;
     const queryParams = [];
@@ -795,71 +790,152 @@ export const updateInvoiceStatus = async (req, res, next) => {
 // 5. PAYMENTS
 // ==========================================
 
+const VALID_PAYMENT_MODES = new Set(['Cash', 'Bank Transfer', 'UPI', 'Cheque', 'Card', 'Other']);
+
 export const recordPayment = async (req, res, next) => {
-  const { invoice_id, amount, payment_mode, reference_no, notes } = req.body;
-
-  if (!invoice_id || !amount || !payment_mode) {
-    return res.status(400).json({ success: false, message: 'Required fields: invoice_id, amount, payment_mode.' });
+  const { invoice_id, amount, payment_date, payment_mode, reference_no, notes } = req.body;
+  if (!invoice_id) {
+    return res.status(400).json({ success: false, message: 'invoice_id is required.' });
   }
 
-  const payAmt = parseFloat(amount);
-  if (payAmt <= 0) {
-    return res.status(400).json({ success: false, message: 'Payment amount must be greater than zero.' });
+  let amountPaise;
+  try {
+    amountPaise = toPaise(amount, { allowNegative: false, allowZero: false });
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message });
   }
 
-  const client = await pool.connect();
+  if (!payment_mode || !VALID_PAYMENT_MODES.has(payment_mode)) {
+    return res.status(400).json({
+      success: false,
+      message: `payment_mode must be one of: ${Array.from(VALID_PAYMENT_MODES).join(', ')}.`
+    });
+  }
+  if (payment_mode !== 'Cash' && (!reference_no || !String(reference_no).trim())) {
+    return res.status(400).json({ success: false, message: 'reference_no is required for non-Cash payments.' });
+  }
+
+  const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
 
-    // 1. SELECT * FROM invoices WHERE id = $1 FOR UPDATE
-    const invRes = await client.query(`SELECT * FROM invoices WHERE id = $1 FOR UPDATE`, [invoice_id]);
+    const invRes = await client.query(
+      `SELECT id, customer_id, total_amount, paid_amount, status FROM invoices WHERE id = $1 FOR UPDATE`,
+      [invoice_id]
+    );
     if (invRes.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ success: false, message: 'Invoice not found.' });
     }
-    
-    const invoice = invRes.rows[0];
-    const totalAmount = parseFloat(invoice.total_amount);
-    const prevPaid = parseFloat(invoice.paid_amount);
-    
-    const nextPaid = prevPaid + payAmt;
-    if (nextPaid > totalAmount) {
+    const inv = invRes.rows[0];
+    if (['Voided', 'Draft', 'Paid'].includes(inv.status)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ success: false, message: 'Payment exceeds outstanding invoice amount.' });
-    }
-    let nextStatus = 'Partially Paid';
-    if (nextPaid >= totalAmount) {
-      nextStatus = 'Paid';
+      return res.status(400).json({ success: false, message: `Cannot record payment on a ${inv.status} invoice.` });
     }
 
-    // 2. Insert Payment Record
-    const insertPaymentText = `
-      INSERT INTO payments (invoice_id, payment_date, amount, payment_mode, reference_no, notes)
-      VALUES ($1, CURRENT_DATE, $2, $3, $4, $5)
+    const totalPaise = toPaise(inv.total_amount);
+    const paidPaise = toPaise(inv.paid_amount || 0);
+    const remainingPaise = totalPaise - paidPaise;
+
+    if (amountPaise > remainingPaise) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        message: `Payment amount (${fromPaise(amountPaise)}) exceeds remaining balance (${fromPaise(remainingPaise)}).`
+      });
+    }
+
+    const newPaidPaise = paidPaise + amountPaise;
+    const newStatus = newPaidPaise === totalPaise ? 'Paid' : 'Partially Paid';
+
+    const payRes = await client.query(`
+      INSERT INTO payments (invoice_id, amount, payment_date, payment_mode, reference_no, notes, recorded_by)
+      VALUES ($1, $2, COALESCE($3::date, (now() AT TIME ZONE 'Asia/Kolkata')::date), $4, $5, $6, $7)
       RETURNING *
-    `;
-    const pRes = await client.query(insertPaymentText, [invoice_id, payAmt, payment_mode, reference_no, notes]);
-    const newPayment = pRes.rows[0];
+    `, [invoice_id, fromPaise(amountPaise), payment_date || null, payment_mode, reference_no || null, notes || null, req.user.id]);
 
-    // 3. Update Invoice Header paid amount & status
-    await client.query(`
-      UPDATE invoices
-      SET paid_amount = $1, status = $2, updated_at = NOW()
-      WHERE id = $3
-    `, [nextPaid, nextStatus, invoice_id]);
+    await client.query(
+      `UPDATE invoices SET paid_amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+      [fromPaise(newPaidPaise), newStatus, invoice_id]
+    );
 
-    // 4. Decrease Customer outstanding balance
-    await client.query(`
-      UPDATE customers
-      SET balance = balance - $1, updated_at = NOW()
-      WHERE id = $2
-    `, [payAmt, invoice.customer_id]);
+    if (inv.customer_id) {
+      await client.query(
+        `UPDATE customers SET balance = GREATEST(0, balance - $1), updated_at = NOW() WHERE id = $2`,
+        [fromPaise(amountPaise), inv.customer_id]
+      );
+    }
 
     await client.query('COMMIT');
+    await logActivity(req.user.id, 'RECORD_PAYMENT', 'sales', payRes.rows[0].id, req);
+    return res.status(201).json({ success: true, payment: payRes.rows[0], invoice_status: newStatus });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    next(error);
+  } finally {
+    client.release();
+  }
+};
 
-    await logActivity(req.user.id, 'RECORD_PAYMENT', 'sales', newPayment.id, req);
+export const reversePayment = async (req, res, next) => {
+  const { id } = req.params;
+  const { reason } = req.body;
 
-    return res.status(201).json({ success: true, payment: newPayment });
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const payRes = await client.query(`SELECT * FROM payments WHERE id = $1 FOR UPDATE`, [id]);
+    if (payRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'Payment not found.' });
+    }
+    const orig = payRes.rows[0];
+    if (orig.is_reversal) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Cannot reverse a reversal entry.' });
+    }
+
+    const alreadyReversed = await client.query(
+      `SELECT 1 FROM payments WHERE reversed_payment_id = $1 LIMIT 1`,
+      [id]
+    );
+    if (alreadyReversed.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'This payment has already been reversed.' });
+    }
+
+    const invRes = await client.query(
+      `SELECT id, customer_id, total_amount, paid_amount, status FROM invoices WHERE id = $1 FOR UPDATE`,
+      [orig.invoice_id]
+    );
+    const inv = invRes.rows[0];
+    const origPaise = toPaise(orig.amount);
+    const paidPaise = toPaise(inv.paid_amount || 0);
+    const newPaidPaise = Math.max(0, paidPaise - origPaise);
+    const newStatus = newPaidPaise === 0 ? 'Unpaid' : 'Partially Paid';
+
+    const revRes = await client.query(`
+      INSERT INTO payments (invoice_id, amount, payment_date, payment_mode, reference_no, notes, recorded_by, is_reversal, reversed_payment_id)
+      VALUES ($1, $2, (now() AT TIME ZONE 'Asia/Kolkata')::date, $3, $4, $5, $6, TRUE, $7)
+      RETURNING *
+    `, [orig.invoice_id, (-origPaise / 100).toFixed(2), orig.payment_mode, orig.reference_no, reason || 'Payment reversal', req.user.id, id]);
+
+    await client.query(
+      `UPDATE invoices SET paid_amount = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+      [fromPaise(newPaidPaise), newStatus, orig.invoice_id]
+    );
+
+    if (inv.customer_id) {
+      await client.query(
+        `UPDATE customers SET balance = balance + $1, updated_at = NOW() WHERE id = $2`,
+        [fromPaise(origPaise), inv.customer_id]
+      );
+    }
+
+    await client.query('COMMIT');
+    await logActivity(req.user.id, 'REVERSE_PAYMENT', 'sales', id, req);
+    return res.status(201).json({ success: true, reversal: revRes.rows[0], invoice_status: newStatus });
   } catch (error) {
     await client.query('ROLLBACK');
     next(error);

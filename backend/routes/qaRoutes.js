@@ -6,7 +6,10 @@ import {
   getTests, createTest, getTestById, submitTestResults, uploadTestReport, approveTest, getPendingApprovals
 } from '../controllers/qaController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 router.use(verifyToken);
 
 // Checklists

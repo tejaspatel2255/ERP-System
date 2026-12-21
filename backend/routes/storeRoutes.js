@@ -5,11 +5,14 @@ import {
   getCategories, createCategory,
   getItems, createItem, getItemById, updateItem, deleteItem,
   getGRNs, createGRN, getGRNById,
-  issueStock, getIssues, getIssueById,
+  issueStock, getIssues, getIssueById, adjustStock,
   getStockLedger, getStockPosition, getStockAlerts
 } from '../controllers/storeController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 router.use(verifyToken);
 
 // ── CATEGORIES ──────────────────────────────────────────────────────────────
@@ -30,6 +33,7 @@ router.get('/grn/:id', requirePermission('store', 'view'), getGRNById);
 
 // ── STOCK ISSUE (STOCK OUT) ──────────────────────────────────────────────────
 router.post('/issue', requirePermission('store', 'create'), issueStock);
+router.post('/adjustments', requirePermission('store', 'edit'), adjustStock);
 router.get('/issues', requirePermission('store', 'view'), getIssues);
 router.get('/issues/:id', requirePermission('store', 'view'), getIssueById);
 

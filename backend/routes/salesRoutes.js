@@ -21,13 +21,17 @@ import {
   getInvoiceById,
   updateInvoiceStatus,
   recordPayment,
+  reversePayment,
   getPayments,
   getSummaryReport,
   getByCustomerReport,
   getByMonthReport
 } from '../controllers/salesController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 // Verify token for all sales endpoints
 router.use(verifyToken);
@@ -70,6 +74,7 @@ router.patch('/invoices/:id/status', requirePermission('sales', 'edit'), updateI
 // PAYMENTS
 // ==========================================
 router.post('/payments', requirePermission('sales', 'create'), recordPayment);
+router.post('/payments/:id/reverse', requirePermission('sales', 'approve'), reversePayment);
 router.get('/payments', requirePermission('sales', 'view'), getPayments);
 
 // ==========================================

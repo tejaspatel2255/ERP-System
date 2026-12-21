@@ -14,7 +14,10 @@ import {
   getDispatchSchedule
 } from '../controllers/dispatchController.js';
 
+import { registerUuidParams } from '../middleware/validateUuid.js';
+
 const router = express.Router();
+registerUuidParams(router);
 
 router.use(verifyToken);
 

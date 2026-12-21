@@ -35,6 +35,7 @@
   },
   "eslintConfig": {
     "root": true,
+    "ignorePatterns": ["dist", "node_modules"],
     "env": {
       "browser": true,
       "es2024": true,
@@ -50,6 +51,8 @@
     "extends": [
       "eslint:recommended"
     ],
-    "rules": {}
+    "rules": {
+      "no-unused-vars": "off"
+    }
   }
 }

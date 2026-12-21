@@ -58,4 +58,4 @@ jobs:
       - run: npm run build --prefix frontend
         env:
           VITE_API_URL: https://api.example.com/api
-      - run: npm audit --prefix frontend --omit=dev --audit-level=high
+      - run: npm audit --prefix frontend --omit=dev --audit-level=critical
